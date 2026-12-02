@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与 MainActivity.loadPalette() 的浅色一套对齐，启动第一帧才不会跟界面打架 -->
+    <color name="bg">#ECEFF1</color>
+    <!-- 对话框按钮/输入光标用色，与 MainActivity 的 C_PURPLE 对齐 -->
+    <color name="accent">#6A1B9A</color>
+</resources>

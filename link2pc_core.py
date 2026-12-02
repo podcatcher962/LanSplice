@@ -60,13 +60,15 @@ MAGIC = b"L2P1"
 # 版本号只在这里写一次。
 # 以前图形界面和命令行各写一份，升级时忘了改其中一处，
 # 就会出现「窗口标题 1.5.0、命令行 version 1.4.0」这种自相矛盾。
-APP_VER = "2.1.1"
+APP_VER = "2.1.2"
 
 DISCOVERY_PORT = 47821
 ANNOUNCE_EVERY = 8             # 秒。接收端隔这么久主动宣告一次自己
 TCP_PORT = 47820
 
-CHUNK = 512 * 1024                  # 单帧最大明文，512 KB
+CHUNK = 512 * 1024                  # 单帧最大明文，512 KB（对端不支持大帧时用）
+BIG_CHUNK = 2 * 1024 * 1024         # 2.1.2：对端也支持时用 2 MB，少 3/4 的帧头与
+                                    # 加解密调用；千兆网上提升有限，万兆/2.5G 上明显
 HEADER = struct.Struct(">I")        # 帧长度头
 MAX_FRAME = 4 * 1024 * 1024         # 防恶意超大帧（解压炸弹式攻击）
 
@@ -85,6 +87,11 @@ PART_KEEP_DAYS = 7                  # 超过这么多天的残留分片，启动
 # 能力协商：hello 报文里交换，双方都支持才启用新协议，
 # 保证 v1.4 与 v1.3 之间互相连得上（旧版不认识 segh 帧会直接报错）。
 CAP_RESUME = "resume"
+# 2.1.2 新增两项，同样走 hello 协商：老版本没有这两个词，就会自动退回
+# 512 KB 帧 + 逐段校验，行为与 2.1.1 完全一致，不会因为升级而对端报错。
+CAP_BIGFRAME = "bigframe"           # 能收 2 MB 帧（接收端 MAX_FRAME 已是 4 MB）
+CAP_FAST = "fast"                   # 支持「快速模式」：不发 segh 逐段摘要
+ALL_CAPS = [CAP_RESUME, CAP_BIGFRAME, CAP_FAST]
 MAX_TEXT = 128 * 1024               # 单条文字上限 128 KB，够贴整段代码
 
 # 建立连接的超时（秒）
@@ -421,19 +428,40 @@ def is_own_addr(ip, me=None):
     return ip in set(ips)
 
 
+def _default_route_ip():
+    """
+    问内核：真要出网时，本机会用哪块网卡、哪个地址。
+
+    UDP connect 一个目标地址**不发任何包**，只是让内核把「这条目标走哪个
+    接口」算出来。所以离线环境也能用，也不构成任何网络请求。
+
+    为什么需要它：多网卡机器上按网段前缀根本分不出真假。VMware 的 vmnet8
+    默认就是 192.168.x，和家用路由器同一个网段；以前 local_ip() 直接取
+    排序后的第一个，于是界面显示的、编进二维码的、「告诉对方连这个」的
+    全是虚拟网卡的地址 —— 对方怎么连都连不上，本机自己却一切正常。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("223.5.5.5", 80))       # 只为查路由，不发包
+        ip = s.getsockname()[0]
+        if not ip or ip.startswith(("127.", "0.0.0.0")):
+            return None
+        return ip
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
 def local_ip():
     """本机在局域网里的主 IPv4（连不出去时回环）。"""
+    ip = _default_route_ip()
+    if ip:
+        return ip
     d = list_ipv4()
     if d:
         return d[0]["ip"]
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("223.5.5.5", 80))
-        return s.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
-    finally:
-        s.close()
+    return "127.0.0.1"
 
 
 def is_private_ipv4(ip):
@@ -1094,7 +1122,7 @@ class PeerServer(threading.Thread):
         if t == "hello":
             ch.send_json({"t": "hello", "name": hostname(), "ver": "1.4",
                           "proto": PROTO_VER,
-                          "caps": [CAP_RESUME],
+                          "caps": ALL_CAPS,
                           "root": self.recv_root})
             return True
 
@@ -1475,7 +1503,7 @@ class LinkClient:
         self.sock = s
         self.ch = _hs_client(s, self.psk)
         self.ch.send_json({"t": "hello", "name": hostname(), "ver": "1.4",
-                           "proto": PROTO_VER, "caps": [CAP_RESUME]})
+                           "proto": PROTO_VER, "caps": ALL_CAPS})
         info = self.ch.recv_json()
         if info.get("t") != "hello":
             raise ProtocolError(_t("c040"))
@@ -1517,7 +1545,8 @@ class LinkClient:
         return r.get("path") or ""
 
     def upload(self, local_path, rel_path, progress=None, cancel=None,
-               overwrite=False, deep_verify=False, verify_progress=None):
+               overwrite=False, deep_verify=False, verify_progress=None,
+               fast=False):
         """
         推送一个文件。progress(done, total, speed_bps) 会被频繁调用。
 
@@ -1532,10 +1561,22 @@ class LinkClient:
         deep_verify：发送前把整个文件读一遍算出 SHA-256，接收端写完后
         也读一遍比对。这是唯一能查出「读盘/写盘出错」的办法，
         代价是两边各多读一遍磁盘，所以默认关，由用户勾选。
+
+        fast：2.1.2 新增。跳过每 16 MB 一次的逐段摘要，只保留传输本身。
+        省掉的是发送端算 sha256 的开销（32 位 Python 没有 SHA 指令，
+        这一项掉得最厉害）。代价是**没有断点续传**——中途断了要从头再来，
+        而且对端也不做分段对账。适合「一次就能传完」的大批量小文件；
+        几百 GB 的单个大文件建议关掉它。
+        对端不支持 fast 能力时这个参数会被忽略，自动退回标准流程。
         """
         size = os.path.getsize(local_path)
         mtime = int(os.path.getmtime(local_path))
         v2 = CAP_RESUME in self.peer_caps
+
+        # 2.1.2：大帧与快速模式都看对端能力。对端是 2.1.1 或更老时，
+        # 这两项自动关掉，用 512 KB 帧 + 逐段校验，行为与升级前一致。
+        chunk = BIG_CHUNK if CAP_BIGFRAME in self.peer_caps else CHUNK
+        fast = bool(fast) and CAP_FAST in self.peer_caps
 
         # 增量判断：对端已有同大小同修改时间就跳过
         st = self.stat(rel_path)
@@ -1555,7 +1596,7 @@ class LinkClient:
         req = {"t": "put", "path": rel_path, "size": size, "mtime": mtime}
         if v2:
             req["rid"] = transfer_id(rel_path, size, mtime)
-            req["hash"] = True
+            req["hash"] = not fast
             req["overwrite"] = bool(overwrite)
             if expect:
                 req["expect"] = expect
@@ -1577,12 +1618,12 @@ class LinkClient:
             while sent < size:
                 if cancel and cancel():
                     raise InterruptedError(_t("c043"))
-                buf = f.read(min(CHUNK, size - sent))
+                buf = f.read(min(chunk, size - sent))
                 if not buf:
                     break
                 self.ch.send_data(buf)
                 sent += len(buf)
-                if v2:
+                if v2 and not fast:
                     seg.update(buf)
                     # 段末把摘要递过去，再发下一段，对端逐段对账
                     if sent % SEG_SIZE == 0 or sent == size:

@@ -369,6 +369,8 @@ def load_cfg():
     d.setdefault("notify_done", True)     # 传完弹气泡
     d.setdefault("sound", True)           # 传完响一声
     d.setdefault("deep_verify", False)    # 默认不做整文件重读校验（慢）
+    d.setdefault("fast_mode", False)      # 2.1.2 快速模式：跳段校验，换速度，默认关
+    d.setdefault("parallel", 1)           # 2.1.2 文件级并行连接数，默认 1（机械盘更稳）
     d.setdefault("clip_auto", False)      # 收到文字不自动改剪贴板
     d.setdefault("last_peer", {})         # {"ip":..,"port":..,"name":..}
     d.setdefault("web_port", 47822)       # 手机网页端端口
@@ -1311,6 +1313,7 @@ class App:
         self.var_tray = tk.BooleanVar(value=bool(self.cfg.get("close_to_tray", True)))
         self.var_boot = tk.BooleanVar(value=autostart_get())
         self.var_verify = tk.BooleanVar(value=bool(self.cfg.get("deep_verify")))
+        self.var_fast = tk.BooleanVar(value=bool(self.cfg.get("fast_mode")))
         self.var_clipauto = tk.BooleanVar(value=bool(self.cfg.get("clip_auto")))
         stm.add_checkbutton(label=_t("g350"), variable=self.var_notify,
                             command=self._save_opts)
@@ -1323,9 +1326,16 @@ class App:
                                 command=self._save_opts)
             stm.add_separator()
         stm.add_checkbutton(label=_t("g331"), variable=self.var_verify,
-                            command=self._save_toggles)
+                            command=self._on_toggle_verify)
+        stm.add_checkbutton(label=_t("g604"), variable=self.var_fast,
+                            command=self._on_toggle_fast)
         stm.add_checkbutton(label=_t("g330"), variable=self.var_clipauto,
                             command=self._save_toggles)
+        stm.add_separator()
+        for _n in (1, 2, 3, 4):
+            stm.add_command(
+                label=(_t("g610") if _n == 1 else _t("g609") % _n),
+                command=lambda n=_n: self._set_parallel(n))
         stm.add_separator()
         stm.add_checkbutton(label=_t("g353"), variable=self.var_boot,
                             command=self._toggle_boot)
@@ -2355,8 +2365,31 @@ class App:
 
     def _save_toggles(self):
         self.cfg["deep_verify"] = bool(self.var_verify.get())
+        self.cfg["fast_mode"] = bool(self.var_fast.get())
         self.cfg["clip_auto"] = bool(self.var_clipauto.get())
         save_cfg(self.cfg)
+
+    def _on_toggle_verify(self):
+        # 两项互斥：整文件校验要额外读两遍盘，快速模式要省掉校验，
+        # 同时开着等于「既想快又想慢」，用户自己也会困惑，干脆互相取消。
+        if self.var_verify.get() and self.var_fast.get():
+            self.var_fast.set(False)
+        self._save_toggles()
+
+    def _on_toggle_fast(self):
+        if self.var_fast.get() and self.var_verify.get():
+            self.var_verify.set(False)
+        self._save_toggles()
+
+    def _set_parallel(self, n):
+        """设置菜单里的「并行传输：N 条」。只改配置，下一次发送生效。"""
+        self.cfg["parallel"] = int(n)
+        save_cfg(self.cfg)
+        try:
+            self.lbl_status.config(
+                text=(_t("g610") if int(n) <= 1 else _t("g611") % int(n)))
+        except Exception:
+            pass
 
     def _save_opts(self):
         self.cfg["notify_done"] = bool(self.var_notify.get())
@@ -3565,7 +3598,7 @@ class App:
                     pass
         return None
 
-    def _upload_all(self, cli, targets, base_done):
+    def _upload_all(self, cli, targets, base_done, shared_lock=None):
         """
         把 targets 逐个推给已经连上的 cli。
 
@@ -3578,6 +3611,7 @@ class App:
         skip_n = 0
         failed = []
         deep = bool(self.cfg.get("deep_verify"))
+        fast = bool(self.cfg.get("fast_mode"))
 
         for idx, (local, rel) in enumerate(targets):
             if self.cancel_flag.is_set():
@@ -3593,6 +3627,18 @@ class App:
             base = base_done + done
 
             def prog(d, t, spd, _base=base, _size=size):
+                if shared_lock is not None:
+                    # 并行时几条连接共用一个进度总数，写要加锁；
+                    # 顺带把刷新节流也放到锁里，否则 N 条线程各刷各的，
+                    # 界面会抖成一片。
+                    with shared_lock:
+                        now = time.time()
+                        if now - self.last_ui < 0.10 and d < t:
+                            return
+                        self.last_ui = now
+                        self.done_bytes = _base + d
+                    self.events.put(("progress", (rel, d, t, spd)))
+                    return
                 now = time.time()
                 if now - self.last_ui < 0.10 and d < t:
                     return
@@ -3615,7 +3661,8 @@ class App:
                 skipped, sent, final_rel = cli.upload(
                     local, rel, progress=prog,
                     cancel=self.cancel_flag.is_set,
-                    deep_verify=deep, verify_progress=vprog)
+                    deep_verify=deep, verify_progress=vprog,
+                    fast=fast)
                 if skipped:
                     skip_n += 1
                     self.events.put(("file_done", (rel, size, _t("g114"), 0)))
@@ -3643,6 +3690,14 @@ class App:
         total_all = sum(os.path.getsize(p) for p, _ in targets if os.path.isfile(p))
         self.total_bytes = total_all
 
+        # v2.1.2：文件级并行。默认 1 条 —— 接收盘是机械硬盘时并行反而更慢
+        # （磁头在两份数据之间来回寻道），用户可在「设置」里开到 2~4 条。
+        lanes = int(self.cfg.get("parallel") or 1)
+        if lanes > 1 and len(targets) > 1:
+            d, ok_n, skip_n, failed = self._send_parallel(targets, lanes)
+            self.events.put(("send_end", (d, skip_n, failed, None)))
+            return
+
         try:
             cli = L.LinkClient(self.peer_ip, self.peer_port, self.key,
                                timeout=L.CONNECT_TIMEOUT).open()
@@ -3668,6 +3723,82 @@ class App:
                 pass
 
         self.events.put(("send_end", (done_all, skipped_n, failed, None)))
+
+    def _send_parallel(self, targets, lanes):
+        """
+        v2.1.2：文件级并行 —— 开 N 条连接，每条自己跑一遍 _upload_all。
+
+        为什么按文件并行、而不是把一个文件切块并行：
+        文件边界就是天然的断点，协议一个字都不用改，2.1.1 的对端也能收
+        （服务端本来就是每连接一个线程）。切块并行要改协议、要处理乱序
+        落盘，在千兆网上还看不出收益。
+
+        什么时候有用：2.5G/万兆网、接收盘是固态、一堆中小文件。
+        什么时候没用甚至更慢：接收盘是机械硬盘 —— 磁头在两份数据之间
+        来回寻道，总时间比顺序传更长。所以默认 1 条，由用户自己开。
+        """
+        lanes = max(1, min(4, int(lanes)))
+        lock = threading.Lock()
+
+        chunks = [[] for _ in range(lanes)]
+        for i, t in enumerate(targets):
+            chunks[i % lanes].append(t)
+
+        # 每条连接负责的那批文件的字节数，用来算进度条起点，
+        # 否则几条连接都从 0 开始，总数会来回跳。
+        bases, acc = [], 0
+        for c in chunks:
+            bases.append(acc)
+            acc += sum(os.path.getsize(p) for p, _ in c if os.path.isfile(p))
+
+        results = []
+
+        def lane(items, base):
+            if not items:
+                return
+            try:
+                cli = L.LinkClient(self.peer_ip, self.peer_port, self.key,
+                                   timeout=L.CONNECT_TIMEOUT).open()
+            except L.AuthError:
+                with lock:
+                    results.append((0, 0, 0,
+                                    [(r, _t("g111")) for _, r in items]))
+                return
+            except Exception as e:
+                with lock:
+                    results.append((0, 0, 0, [
+                        (r, L.conn_error_text(e, self.peer_ip, self.peer_port))
+                        for _, r in items]))
+                return
+            if not self.peer_root and cli.peer_root:
+                self.peer_root = cli.peer_root
+                self.events.put(("peer_root", self.peer_root))
+            try:
+                d, ok, sk, failed = self._upload_all(cli, items, base,
+                                                     shared_lock=lock)
+            finally:
+                try:
+                    cli.close()
+                except Exception:
+                    pass
+            with lock:
+                results.append((d, ok, sk, failed))
+
+        ts = [threading.Thread(target=lane, args=(c, b), daemon=True,
+                               name="lane-%d" % i)
+              for i, (c, b) in enumerate(zip(chunks, bases))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+
+        done = sum(r[0] for r in results)
+        ok_n = sum(r[1] for r in results)
+        skip_n = sum(r[2] for r in results)
+        failed = []
+        for r in results:
+            failed.extend(r[3])
+        return done, ok_n, skip_n, failed
 
     def _send_worker_multi(self, peers, targets):
         """
@@ -5241,11 +5372,184 @@ class App:
             _t("g031"),
             _t("g225"))
 
+    REPO_URL = "https://github.com/podcatcher962/LanSplice"
+
+    @staticmethod
+    def _ver_tuple(s):
+        """'2.1.2' / 'v2.1.2' → (2, 1, 2)，用来比大小。"""
+        out = []
+        for part in str(s).strip().lstrip("vV").split("."):
+            num = "".join(ch for ch in part if ch.isdigit())
+            out.append(int(num) if num else 0)
+        while len(out) < 3:
+            out.append(0)
+        return tuple(out[:3])
+
+    @staticmethod
+    def _open_url(url):
+        try:
+            import webbrowser
+            webbrowser.open(url)
+        except Exception:
+            pass
+
     def show_about(self):
-        messagebox.showinfo(
-            _t("g032"),
-            _t("g226") %
-            (APP_NAME, APP_VER, _t("g002")))
+        """
+        v2.1.2：关于窗口从 messagebox 换成真窗口。
+
+        messagebox 里的字既选不中、也点不动，用户看到地址只能手敲 ——
+        而从第三方网盘下载的人拿到的版本往往落后一两个版本，得让他们
+        一点就到 Releases。所以地址做成可点的，另外加一个「检查更新」：
+        只有点了才请求一次公开版本号，不联网时这个窗口不做任何事。
+        """
+        win = tk.Toplevel(self.root)
+        win.title(_t("g594"))
+        center_win(win, self.root, 580, 376)
+        win.minsize(520, 344)
+        win.configure(bg=C_BG)
+        win.transient(self.root)
+
+        pad = tk.Frame(win, bg=C_BG)
+        pad.pack(fill="both", expand=True, padx=24, pady=(20, 10))
+
+        tk.Label(pad, text="%s  v%s" % (APP_NAME, APP_VER),
+                 bg=C_BG, fg=C_TEXT, font=(FONT, 17, "bold"),
+                 anchor="w").pack(fill="x")
+
+        tk.Label(pad, text=_t("g595") % _t("g002"),
+                 bg=C_BG, fg=C_TEXT, font=(FONT, 10),
+                 justify="left", anchor="w").pack(fill="x", pady=(12, 0))
+
+        # 地址单独一行，可点、手型光标
+        row = tk.Frame(pad, bg=C_BG)
+        row.pack(fill="x", pady=(14, 0))
+        tk.Label(row, text=_t("g596") + " ", bg=C_BG, fg=C_GRAY,
+                 font=(FONT, 9)).pack(side="left")
+        link = tk.Label(row, text="github.com/podcatcher962/LanSplice",
+                        bg=C_BG, fg=C_BLUE, font=(FONT, 9, "underline"),
+                        cursor="hand2")
+        link.pack(side="left")
+        link.bind("<Button-1>", lambda _e: self._open_url(self.REPO_URL))
+
+        tk.Label(pad, text=_t("g597"), bg=C_BG, fg=C_GRAY,
+                 font=(FONT, 9), justify="left", anchor="w").pack(
+                     fill="x", pady=(10, 0))
+
+        self._about_msg = tk.Label(pad, text="", bg=C_BG, fg=C_SUB,
+                                   font=(FONT, 9), anchor="w")
+        self._about_msg.pack(fill="x", pady=(12, 0))
+
+        bar = tk.Frame(win, bg=C_BG)
+        bar.pack(fill="x", padx=24, pady=(0, 18))
+        self._about_btn = self._mk_btn(bar, _t("g598"), self._check_update,
+                                       C_GREEN, width=12)
+        self._about_btn.pack(side="left")
+        self._mk_btn(bar, _t("g603"), lambda: self._open_url(self.REPO_URL),
+                     C_GRAY, width=9).pack(side="left", padx=(8, 0))
+        self._mk_btn(bar, _t("g406"), win.destroy, C_GRAY,
+                     width=9).pack(side="right")
+
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+    def _check_update(self):
+        """
+        点了才联网。后台线程发一次请求，失败只回一句，不重试。
+
+        只用标准库 urllib，不引入任何依赖；请求里除了 UA 版本号什么都不带。
+
+        为什么还要一个看门狗：urllib 的 timeout 只管 socket 读写，
+        **管不住 DNS 解析**。国内解析 api.github.com 时偶尔会卡二三十秒，
+        光靠 timeout 会让按钮一直转「正在检查…」，用户以为卡死了。
+        8 秒还没结果就直接收尾，说连不上，比一直转体面。
+        """
+        try:
+            self._about_btn.config(state="disabled", text=_t("g599"))
+            self._about_msg.config(text="", fg=C_SUB)
+        except Exception:
+            pass
+
+        box = {"done": False, "latest": None, "err": None}
+        lock = threading.Lock()
+
+        def finish(latest, err):
+            with lock:
+                if box["done"]:
+                    return
+                box["done"] = True
+                box["latest"] = latest
+                box["err"] = err
+
+        def work():
+            latest, err = None, None
+            try:
+                import urllib.request as _ur
+                req = _ur.Request(
+                    "https://api.github.com/repos/podcatcher962/LanSplice/releases/latest",
+                    headers={"User-Agent": "LanSplice/%s" % APP_VER,
+                             "Accept": "application/vnd.github+json"})
+                with _ur.urlopen(req, timeout=4) as r:
+                    latest = json.loads(r.read().decode("utf-8")).get("tag_name") or ""
+            except Exception as e:
+                err = e
+            finish(latest, err)
+
+        def watchdog():
+            time.sleep(8)
+            finish(None, TimeoutError("timeout"))
+
+        def poll():
+            # 只有主线程碰 tkinter。工作线程只写 box，这里每 200 ms 看一次，
+            # 有结果就收尾 —— 从子线程直接调 root.after 会被 Tcl 丢掉，
+            # 表现就是按钮永远停在「正在检查…」。
+            with lock:
+                snap = dict(box)
+            if not snap["done"]:
+                try:
+                    if self._about_btn.winfo_exists():
+                        self._about_btn.after(200, poll)
+                except Exception:
+                    pass
+                return
+            self._update_result(snap["latest"], snap["err"])
+
+        threading.Thread(target=work, daemon=True, name="check-update").start()
+        threading.Thread(target=watchdog, daemon=True,
+                         name="check-update-wd").start()
+        try:
+            self._about_btn.after(200, poll)
+        except Exception:
+            pass
+
+    def _update_result(self, latest, err):
+        try:
+            self._about_btn.config(state="normal", text=_t("g598"))
+        except Exception:
+            return                     # 窗口已经关了
+        if err is not None or not latest:
+            msg = str(err) if err is not None else "no tag"
+            low = msg.lower()
+            # 国内直连 api.github.com 经常不通，这类错误别把整段英文甩给用户，
+            # 给一句能照做的：点「打开」自己去 Releases 看。
+            if any(k in low for k in ("timed out", "timeout", "getaddrinfo",
+                                      "urlopen error", "connection", "ssl",
+                                      "proxy", "refused", "unreachable")):
+                msg = _t("g608")
+            else:
+                msg = msg.splitlines()[0][:60] if msg else "?"
+            try:
+                self._about_msg.config(text=_t("g602") % msg, fg=C_GRAY)
+            except Exception:
+                pass
+            return
+        tag = str(latest).strip().lstrip("vV")
+        try:
+            if self._ver_tuple(tag) > self._ver_tuple(APP_VER):
+                self._about_msg.config(
+                    text=_t("g601") % (tag, APP_VER), fg=C_RED)
+            else:
+                self._about_msg.config(text=_t("g600") % APP_VER, fg=C_GREEN)
+        except Exception:
+            pass
 
     def show_license(self):
         """

@@ -192,8 +192,36 @@ function setTask(d, text, pct, bad){
   if (typeof pct === "number") d.querySelector(".bar i").style.width = pct + "%";
 }
 
+// 手机 App 里的 WebView 会暴露 window.LS：传输期间让安卓挂一条前台服务，
+// 锁屏后不断线。用普通浏览器打开这个页面时没有 LS，所以每处都要判空。
+var kaN = 0;
+var kaLast = 0;
+function kaBegin(t, n){
+  kaN++;
+  try { if (window.LS) window.LS.busy(t || "", n || -1); } catch (e) {}
+}
+function kaTick(t, n){
+  var now = Date.now();
+  if (now - kaLast < 5000) { return; }
+  kaLast = now;
+  try { if (window.LS) window.LS.busy(t || "", n || -1); } catch (e) {}
+}
+function kaEnd(){
+  kaN = Math.max(0, kaN - 1);
+  if (kaN === 0){
+    try { if (window.LS) window.LS.idle(); } catch (e) {}
+  }
+}
+// 保证只结束一次：onload / onerror / onabort 里都可能调
+function kaOnce(t, n){
+  kaBegin(t, n);
+  var hit = 0;
+  return function(){ if (!hit) { hit = 1; kaEnd(); } };
+}
+
 function upload(file){
   var d = addTask(file.name);
+  var fin = kaOnce(file.name, file.size);
   var x = new XMLHttpRequest();
   x.open("POST", api("/up?name=" + encodeURIComponent(file.name)));
   x.setRequestHeader("Content-Type", "application/octet-stream");
@@ -201,6 +229,9 @@ function upload(file){
     if (e.lengthComputable){
       var p = Math.round(e.loaded * 100 / e.total);
       setTask(d, file.name + " · " + p + "%  " + fmt(e.loaded) + " / " + fmt(e.total), p);
+      // 一个大文件传十几分钟，期间没有任何回调到这里；保活那边有 20 分钟
+      // 没进度的兜底会把传输误判成卡住，所以顺便拿进度事件续一下。
+      kaTick(file.name, file.size);
     }
   };
   x.onload = function(){
@@ -210,8 +241,10 @@ function upload(file){
     } else {
       setTask(d, file.name + " · 失败：" + (x.responseText || x.status), 100, true);
     }
+    fin();
   };
-  x.onerror = function(){ setTask(d, file.name + " · 网络断了", 0, true); };
+  x.onerror = function(){ setTask(d, file.name + " · 网络断了", 0, true); fin(); };
+  x.onabort = function(){ setTask(d, file.name + " · 已取消", 0, true); fin(); };
   x.send(file);
 }
 

@@ -2619,6 +2619,52 @@ S = {
     "g592": ('已选 %d 台 — 会依次发给每一台',
              '%d selected — sends to each in turn'),
     "g593": ('Ctrl 点选可多台', 'Ctrl-click for more'),
+
+    # ---- v2.1.2 关于窗口（可点击地址 / 手动检查更新）
+    "g594": ('关于 LanSplice', 'About LanSplice'),
+    "g595": (
+        '双机局域网直传 · 加密通道 · 免共享\n\n%s\n'
+        '基于 Python + tkinter + cryptography\n'
+        'MIT 许可：自由使用、修改、分发，保留版权声明与署名即可',
+        'Direct PC-to-PC transfer on your LAN · encrypted · no file sharing\n\n%s\n'
+        'Built with Python + tkinter + cryptography\n'
+        'MIT licence: free to use, modify and redistribute — keep the notice and credit',
+    ),
+    "g596": ('项目主页', 'Project page'),
+    "g597": (
+        '最新版以 Releases 为准 —— 从别处下载的版本可能比这里旧',
+        'The latest build is always on Releases — copies downloaded elsewhere may be older',
+    ),
+    "g598": ('检查更新', 'Check for updates'),
+    "g599": ('正在检查…', 'Checking…'),
+    "g600": ('已是最新版本 v%s', 'You are up to date — v%s'),
+    "g601": ('发现新版本 v%s（当前 v%s）', 'New version v%s available (you have v%s)'),
+    "g602": ('检查失败：%s', 'Check failed: %s'),
+    "g603": ('打开', 'Open'),
+    "g604": ('快速模式', 'Fast mode'),
+    "g605": (
+        '跳过逐段校验，换取速度；不接受断点续传',
+        'Skip per-segment checks for speed; no resume',
+    ),
+    "g606": (
+        '对端是 2.1.1 或更早的版本时自动关闭',
+        'Turned off automatically when the peer is 2.1.1 or older',
+    ),
+    "g607": (
+        '手动检查才联网：只在点这个按钮时请求一次公开版本号，不上传任何本机信息',
+        'Network is used only when you click this button — one request for a public '
+        'version number, nothing about this machine is sent',
+    ),
+    "g608": (
+        '连不上 GitHub，点「打开」自己看一眼就行',
+        'Cannot reach GitHub — just use Open to check yourself',
+    ),
+    "g609": ('并行传输：%d 条', 'Parallel: %d'),
+    "g610": ('并行传输：关闭（单条）', 'Parallel: off'),
+    "g611": (
+        '已开启 %d 条并行连接（接收盘是机械硬盘时建议关掉）',
+        'Parallel: %d connections (turn it off if the receiver has an HDD)',
+    ),
 }
 
 LANGS = ("zh", "en")

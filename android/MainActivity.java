@@ -1,5 +1,6 @@
 package com.lanlan.lansplice;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
@@ -7,16 +8,19 @@ import android.content.ContentResolver;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.InputFilter;
@@ -28,6 +32,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.DownloadListener;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -44,12 +49,16 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -62,6 +71,8 @@ import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 
 /**
@@ -91,6 +102,8 @@ public class MainActivity extends Activity {
     // 颜色不是常量了：跟随浅色/深色两套，在建界面之前由 loadPalette() 定下来
     int C_BG, C_CARD, C_TEXT, C_SUB, C_LINE, C_PURPLE, C_GRAY, C_GREEN, C_RED;
     int C_FIELD, C_DIV;
+    // 可点行（按键）用：填色、无边线、带箭头。输入框是白底 + 边线，两者不能再共用底色
+    int C_ROW, C_ROW_ON;
 
     static final String[] THEMES = {"auto", "light", "dark"};
 
@@ -116,6 +129,8 @@ public class MainActivity extends Activity {
             C_LINE = 0xFF33403E;
             C_FIELD = 0xFF243038;
             C_DIV = 0xFF2A343A;
+            C_ROW = 0xFF2B353B;
+            C_ROW_ON = 0xFF3A474F;
             C_PURPLE = 0xFF8E5CD0;
             C_GRAY = 0xFF4E5F6B;
             C_GREEN = 0xFF4C9E51;
@@ -128,6 +143,8 @@ public class MainActivity extends Activity {
             C_LINE = 0xFFD5DDE2;
             C_FIELD = 0xFFFFFFFF;
             C_DIV = 0xFFEEF2F4;
+            C_ROW = 0xFFE2E8EC;
+            C_ROW_ON = 0xFFCFD9DF;
             C_PURPLE = 0xFF6A1B9A;
             C_GRAY = 0xFF607D8B;
             C_GREEN = 0xFF2E7D32;
@@ -138,12 +155,12 @@ public class MainActivity extends Activity {
     private String themeLabel() {
         String t = sp.getString("theme", "auto");
         if ("dark".equals(t)) {
-            return "深色";
+            return Lang.t("深色");
         }
         if ("light".equals(t)) {
-            return "浅色";
+            return Lang.t("浅色");
         }
-        return "跟随系统";
+        return Lang.t("跟随系统");
     }
 
     // ---------------------------------------------------------------- 状态
@@ -159,6 +176,9 @@ public class MainActivity extends Activity {
     TextView tvTip;
     TextView tvDir;
     TextView tvTheme;
+    TextView tvBatt;
+    /** settingRow() 里那行文字本身，调用方拿它改值（行外壳是 LinearLayout）。 */
+    TextView rowLabel;
     TextView tvOverlay;
     TextView errView;
 
@@ -180,6 +200,7 @@ public class MainActivity extends Activity {
     ValueCallback<Uri[]> filePathCallback;
     static final int REQ_FILE = 0x51;
     static final int REQ_DIR = 0x52;
+    static final int REQ_NOTIF = 0x53;
 
     // ---------------------------------------------------------------- 生命周期
 
@@ -198,12 +219,14 @@ public class MainActivity extends Activity {
                 }
             });
             sp = getSharedPreferences("lansplice", MODE_PRIVATE);
+            Lang.init(this);
             loadPalette();
             wasDark = isDark();
             buildUi();
+            askNotif();
             String crash = readLastCrash();
             if (crash != null) {
-                showText("上次启动出错了：\n\n" + crash, true);
+                showText(Lang.t("上次启动出错了：\n\n") + crash, true);
             }
             // 换配色会重建界面，正在看文件页的人不该被丢回配对页
             if (sp.getBoolean("resume_web", false)) {
@@ -294,6 +317,26 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    /**
+     * Android 13 起，通知归用户管。
+     *
+     * 不给也能照常传，只是锁屏后通知栏没有那条进度 —— 而前台服务又必须挂着一条
+     * 通知，用户会以为「它没在动」。所以第一次进来问一次；拒绝了就不再纠缠。
+     */
+    private void askNotif() {
+        try {
+            if (Build.VERSION.SDK_INT < 33) {
+                return;
+            }
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+        } catch (Throwable ignored) {
+        }
+    }
+
     // ---------------------------------------------------------------- 界面
 
     private int dp(float v) {
@@ -325,7 +368,7 @@ public class MainActivity extends Activity {
         col.addView(h1);
 
         TextView sub = new TextView(this);
-        sub.setText("手机 ↔ 电脑 · 同一个路由器 · 不经过任何服务器");
+        sub.setText(Lang.t("手机 ↔ 电脑 · 同一个路由器 · 不经过任何服务器"));
         sub.setTextColor(C_SUB);
         sub.setTextSize(13);
         sub.setPadding(0, dp(4), 0, dp(20));
@@ -336,7 +379,7 @@ public class MainActivity extends Activity {
         final String lastHost = sp.getString("host", "");
         final String lastCode = sp.getString("code", "");
         if (lastHost.length() > 0 && lastCode.trim().length() >= 16) {
-            Button open = bigButton("打开电脑上的文件（" + lastHost + "）", C_GREEN);
+            Button open = bigButton(Lang.t("打开电脑上的文件（") + lastHost + Lang.t("）"), C_GREEN);
             open.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
                     connectTo(lastHost, DEFAULT_WEB_PORT, "");
@@ -344,25 +387,25 @@ public class MainActivity extends Activity {
             });
             col.addView(open);
             TextView hint = new TextView(this);
-            hint.setText("电脑上点了「发到手机」的文件，都在这一页。");
+            hint.setText(Lang.t("电脑上点了「发到手机」的文件，都在这一页。"));
             hint.setTextColor(C_SUB);
             hint.setTextSize(12);
             hint.setPadding(0, dp(6), 0, dp(4));
             col.addView(hint);
         }
 
-        col.addView(label("配对码"));
+        col.addView(label(Lang.t("配对码")));
         edCode = mkInput("ABCD-EFGH-JKLM-NPQR", sp.getString("code", ""), true);
         col.addView(edCode);
 
         TextView codeTip = new TextView(this);
-        codeTip.setText("在电脑软件主界面点「本机配对码」抄过来，只需一次。");
+        codeTip.setText(Lang.t("在电脑软件主界面点「本机配对码」抄过来，只需一次。"));
         codeTip.setTextColor(C_SUB);
         codeTip.setTextSize(12);
         codeTip.setPadding(0, dp(6), 0, dp(18));
         col.addView(codeTip);
 
-        Button scan = bigButton("搜索局域网电脑", C_PURPLE);
+        Button scan = bigButton(Lang.t("搜索局域网电脑"), C_PURPLE);
         scan.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 doDiscover();
@@ -381,16 +424,16 @@ public class MainActivity extends Activity {
         col.addView(devList);
 
         // 手动输入：路由器开了「AP 隔离」时广播收不到，这条是兜底
-        col.addView(label("或手动填电脑地址"));
+        col.addView(label(Lang.t("或手动填电脑地址")));
         edHost = mkInput("192.168.0.108", sp.getString("host", ""), false);
         col.addView(edHost);
 
-        Button manual = bigButton("连接这台电脑", C_GRAY);
+        Button manual = bigButton(Lang.t("连接这台电脑"), C_GRAY);
         manual.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 String h = edHost.getText().toString().trim();
                 if (h.length() == 0) {
-                    toast("先填电脑地址");
+                    toast(Lang.t("先填电脑地址"));
                     return;
                 }
                 connectTo(h, DEFAULT_WEB_PORT, "");
@@ -405,30 +448,102 @@ public class MainActivity extends Activity {
         col.addView(tvMsg);
 
         // ---- 设置：接收目录 / 深浅色
-        col.addView(label("电脑发来的文件存到哪"));
-        tvDir = settingRow("");
-        tvDir.setOnClickListener(new View.OnClickListener() {
+        col.addView(label(Lang.t("电脑发来的文件存到哪")));
+        LinearLayout rowDir = settingRow("");
+        tvDir = rowLabel;
+        rowDir.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 pickRecvDir();
             }
         });
-        col.addView(tvDir);
+        col.addView(rowDir);
 
-        col.addView(label("深浅色"));
-        tvTheme = settingRow("");
-        tvTheme.setOnClickListener(new View.OnClickListener() {
+        col.addView(label(Lang.t("深浅色")));
+        LinearLayout rowTheme = settingRow("");
+        tvTheme = rowLabel;
+        rowTheme.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 cycleTheme();
             }
         });
-        col.addView(tvTheme);
+        col.addView(rowTheme);
 
-        TextView ver = new TextView(this);
-        ver.setText("LanSplice " + versionName() + " · 手机端");
-        ver.setTextColor(C_SUB);
-        ver.setTextSize(11);
-        ver.setPadding(0, dp(28), 0, 0);
-        col.addView(ver);
+        col.addView(label(Lang.t("语言")));
+        LinearLayout rowLang = settingRow(Lang.modeLabel() + Lang.t("（点这里切换）"));
+        rowLang.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                cycleLang();
+            }
+        });
+        col.addView(rowLang);
+
+        // 国产 ROM 的省电策略会直接掐掉后台线程，前台服务也未必保得住。
+        // 系统留了个「不受限制」的开关，只是藏得很深，这里给个直达入口。
+        col.addView(label(Lang.t("别让系统杀掉传输")));
+        LinearLayout rowBatt = settingRow("");
+        tvBatt = rowLabel;
+        rowBatt.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                askBattery();
+            }
+        });
+        col.addView(rowBatt);
+
+        // 检查更新放在设置区，跟其它设置项一个样子：用户直接看得见、不用点进「关于」找
+        LinearLayout rowUpd = settingRow(Lang.t("检查更新（当前 ") + versionName() + Lang.t("）"));
+        rowUpd.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                checkUpdate();
+            }
+        });
+        col.addView(rowUpd);
+
+        TextView sec = new TextView(this);
+        sec.setText(Lang.t("通道是加密的：X25519 握手 + AES-256-GCM 分帧，配对码对不上连不上。"));
+        sec.setTextColor(C_SUB);
+        sec.setTextSize(12);
+        sec.setPadding(0, dp(18), 0, 0);
+        col.addView(sec);
+
+        // ---- 页脚：版本 / 署名 / 仓库 / 关于
+        // 以前这里只有一行版本号，用户找不到作者、许可、仓库入口，也不知道
+        // 出了问题该找谁。这四样摆出来，后面「关于」里再放免责声明全文。
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.VERTICAL);
+        footer.setPadding(0, dp(30), 0, dp(12));
+        col.addView(footer);
+
+        TextView tvVer = new TextView(this);
+        tvVer.setText("LanSplice " + versionName() + Lang.t("（手机端）\n")
+                + Lang.t("© 2026 永远的兰兰 · MIT 许可"));
+        tvVer.setTextColor(C_SUB);
+        tvVer.setTextSize(12);
+        tvVer.setLineSpacing(dp(3), 1f);
+        footer.addView(tvVer);
+
+        TextView tvWeb = new TextView(this);
+        tvWeb.setText(Lang.t("项目主页（GitHub）　›"));
+        tvWeb.setTextColor(C_PURPLE);
+        tvWeb.setTextSize(12);
+        tvWeb.setPadding(0, dp(10), 0, 0);
+        tvWeb.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                openUrl(REPO_URL);
+            }
+        });
+        footer.addView(tvWeb);
+
+        TextView tvAbout = new TextView(this);
+        tvAbout.setText(Lang.t("关于与免责声明　›"));
+        tvAbout.setTextColor(C_PURPLE);
+        tvAbout.setTextSize(12);
+        tvAbout.setPadding(0, dp(10), 0, 0);
+        tvAbout.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                showAbout();
+            }
+        });
+        footer.addView(tvAbout);
 
         // ---- 网页页
         pageWeb = new FrameLayout(this);
@@ -446,6 +561,32 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 21) {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         }
+        // 网页里的上传是 JS 自己发 XHR 的，Java 这边看不见开始与结束，
+        // 所以给页面一个极小的桥：LS.busy() / LS.idle()。
+        // 用普通浏览器打开这个页面时 window.LS 不存在，页面那边必须自己判空。
+        web.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void busy(String t) {
+                busy(t, -1);
+            }
+
+            @JavascriptInterface
+            public void busy(String t, long bytes) {
+                if (KeepAlive.running()) {
+                    KeepAlive.update(t == null ? "" : t, -1);
+                } else {
+                    KeepAlive.begin(MainActivity.this, Lang.t("正在发送到电脑"),
+                            t == null ? "" : t);
+                }
+                // 页面知道文件多大，顺手告诉服务：小文件不锁 WiFi
+                KeepAlive.wantWifi(bytes);
+            }
+
+            @JavascriptInterface
+            public void idle() {
+                KeepAlive.end(MainActivity.this);
+            }
+        }, "LS");
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, String url) {
@@ -472,12 +613,12 @@ public class MainActivity extends Activity {
                     return;
                 }
                 String d = (er == null) ? "" : String.valueOf(er.getDescription());
-                showWebError("连不上这台电脑",
-                        "地址 " + host + ":" + webPort + "\n" + d
-                                + "\n\n常见的三个原因：\n"
-                                + "· 手机和电脑不在同一个路由器 / 同网段\n"
-                                + "· 电脑上的 LanSplice 已经退出\n"
-                                + "· 路由器开了「AP 隔离」，设备之间互相看不见");
+                showWebError(Lang.t("连不上这台电脑"),
+                        Lang.t("地址 ") + host + ":" + webPort + "\n" + d
+                                + Lang.t("\n\n常见的三个原因：\n")
+                                + Lang.t("· 手机和电脑不在同一个路由器 / 同网段\n")
+                                + Lang.t("· 电脑上的 LanSplice 已经退出\n")
+                                + Lang.t("· 路由器开了「AP 隔离」，设备之间互相看不见"));
             }
 
             @Override
@@ -488,10 +629,10 @@ public class MainActivity extends Activity {
                 }
                 int sc = res.getStatusCode();
                 if (sc == 401 || sc == 403) {
-                    showWebError("配对码对不上",
-                            "电脑拒绝了这次访问（HTTP " + sc + "）。\n\n"
-                                    + "电脑上的配对码可能刚被重置过。回到上一页，"
-                                    + "点电脑主界面的「本机配对码」重新抄一次。");
+                    showWebError(Lang.t("配对码对不上"),
+                            Lang.t("电脑拒绝了这次访问（HTTP ") + sc + Lang.t("）。\n\n")
+                                    + Lang.t("电脑上的配对码可能刚被重置过。回到上一页，")
+                                    + Lang.t("点电脑主界面的「本机配对码」重新抄一次。"));
                 }
             }
         });
@@ -520,10 +661,10 @@ public class MainActivity extends Activity {
                     if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
                         i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                     }
-                    startActivityForResult(Intent.createChooser(i, "选择文件"), REQ_FILE);
+                    startActivityForResult(Intent.createChooser(i, Lang.t("选择文件")), REQ_FILE);
                 } catch (Exception e) {
                     filePathCallback = null;
-                    toast("打不开文件选择器：" + e.getMessage());
+                    toast(Lang.t("打不开文件选择器：") + e.getMessage());
                     return false;
                 }
                 return true;
@@ -573,22 +714,62 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 设置区的一行：看起来像个输入框，点一下才动作。
-     * 不做成 Button，是因为这几行更像「当前值」，不是主操作。
+     * 设置区的一行 = 一个按键，不是输入框。
+     *
+     * 以前这里直接用 inputBg()（白底 + 1dp 边线 + 圆角），和「配对码」「电脑地址」
+     * 两个真输入框长得一模一样，用户分不清哪儿能点、哪儿要打字。现在明确分成两套：
+     *   · 输入框：白底 + 边线，表示「这里可以打字」
+     *   · 按键行：灰底填色、没有边线、右边一个 ›，按下变深，表示「点一下会做点什么」
+     * 返回的是外壳（LinearLayout），文字本身放在 rowLabel 里给调用方改值。
      */
-    private TextView settingRow(String text) {
+    private LinearLayout settingRow(String text) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setBackground(rowBg());
+        box.setPadding(dp(14), dp(12), dp(12), dp(12));
+        box.setMinimumHeight(dp(48));
+        box.setClickable(true);
+        box.setFocusable(true);
+
         TextView t = new TextView(this);
         t.setText(text);
         t.setTextColor(C_TEXT);
         t.setTextSize(15);
-        t.setPadding(dp(14), dp(13), dp(14), dp(13));
-        t.setBackground(inputBg());
-        t.setMinHeight(dp(48));
+        box.addView(t, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView arrow = new TextView(this);
+        arrow.setText("›");
+        arrow.setTextColor(C_SUB);
+        arrow.setTextSize(19);
+        arrow.setPadding(dp(10), 0, dp(2), 0);
+        box.addView(arrow);
+
+        rowLabel = t;
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = dp(6);
-        t.setLayoutParams(p);
-        return t;
+        box.setLayoutParams(p);
+        return box;
+    }
+
+    /** 按键行的底：填色、无边线，按下时换深一档。有按下反馈，别人才知道这是按的。 */
+    private StateListDrawable rowBg() {
+        GradientDrawable on = new GradientDrawable();
+        on.setShape(GradientDrawable.RECTANGLE);
+        on.setColor(C_ROW_ON);
+        on.setCornerRadius(dp(8));
+
+        GradientDrawable off = new GradientDrawable();
+        off.setShape(GradientDrawable.RECTANGLE);
+        off.setColor(C_ROW);
+        off.setCornerRadius(dp(8));
+
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_pressed}, on);
+        s.addState(new int[]{}, off);
+        return s;
     }
 
     private void refreshSettings() {
@@ -596,7 +777,53 @@ public class MainActivity extends Activity {
             tvDir.setText(recvDirLabel());
         }
         if (tvTheme != null) {
-            tvTheme.setText(themeLabel() + "（点这里切换）");
+            tvTheme.setText(themeLabel() + Lang.t("（点这里切换）"));
+        }
+        if (tvBatt != null) {
+            tvBatt.setText(battLabel() + Lang.t("（点这里改）"));
+        }
+    }
+
+    /** 现在是不是「不受省电限制」。API 23 起才有这个查询，查不到就当没解除。 */
+    private String battLabel() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm.isIgnoringBatteryOptimizations(getPackageName())
+                    ? Lang.t("已解除限制，锁屏也传") : Lang.t("受系统省电限制");
+        } catch (Throwable e) {
+            return Lang.t("受系统省电限制");
+        }
+    }
+
+    /**
+     * 解除省电限制。
+     *
+     * 分两步：先请求「针对本应用」的豁免（部分 ROM 会直接弹确认框），
+     * 弹不出来再退到系统的电池优化列表页，让用户自己找。两处都没有，
+     * 就给一句话告诉他去哪——总比点了没反应强。
+     */
+    private void askBattery() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                toast(Lang.t("已经不受限制了，锁屏传输不会被系统掐断"));
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent i = new Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            startActivity(new Intent(
+                    android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Throwable e) {
+            toast(Lang.t("这台手机没有这个设置页：去「设置 → 电池 → 应用」，把 LanSplice 设为不限制"));
         }
     }
 
@@ -610,8 +837,8 @@ public class MainActivity extends Activity {
         // 已经选过的人，第二个念头往往是「换回默认」——给个能退回去的路，
         // 否则一旦点了目录选择器就再也没法恢复成系统「下载」目录。
         new AlertDialog.Builder(this)
-                .setTitle("电脑发来的文件存到哪")
-                .setItems(new String[]{"重新选一个目录", "恢复系统「下载」目录"},
+                .setTitle(Lang.t("电脑发来的文件存到哪"))
+                .setItems(new String[]{Lang.t("重新选一个目录"), Lang.t("恢复系统「下载」目录")},
                         new DialogInterface.OnClickListener() {
                             public void onClick(DialogInterface d, int i) {
                                 if (i == 0) {
@@ -619,11 +846,11 @@ public class MainActivity extends Activity {
                                 } else {
                                     sp.edit().remove("recv_tree").apply();
                                     refreshSettings();
-                                    toast("以后存到系统「下载」目录");
+                                    toast(Lang.t("以后存到系统「下载」目录"));
                                 }
                             }
                         })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(Lang.t("取消"), null)
                 .show();
     }
 
@@ -636,14 +863,14 @@ public class MainActivity extends Activity {
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             startActivityForResult(i, REQ_DIR);
         } catch (Exception e) {
-            toast("这台手机没有目录选择器");
+            toast(Lang.t("这台手机没有目录选择器"));
         }
     }
 
     private String recvDirLabel() {
         String t = sp.getString("recv_tree", "");
         if (t.length() == 0) {
-            return "系统「下载」目录（点这里改）";
+            return Lang.t("系统「下载」目录（点这里改）");
         }
         try {
             Uri u = Uri.parse(t);
@@ -656,7 +883,7 @@ public class MainActivity extends Activity {
                     if (c.moveToFirst()) {
                         String n = c.getString(0);
                         if (n != null && n.length() > 0) {
-                            return n + "（点这里改）";
+                            return n + Lang.t("（点这里改）");
                         }
                     }
                 } finally {
@@ -665,7 +892,7 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
-        return "已选目录（点这里改）";
+        return Lang.t("已选目录（点这里改）");
     }
 
     /** 跟随系统 -> 浅色 -> 深色 -> 跟随系统。改完重建界面最省事，配色处处生效。 */
@@ -673,6 +900,19 @@ public class MainActivity extends Activity {
         String t = sp.getString("theme", "auto");
         String next = "auto".equals(t) ? "light" : ("light".equals(t) ? "dark" : "auto");
         sp.edit().putString("theme", next).apply();
+        recreateKeepingPage();
+    }
+
+    /**
+     * 切语言：跟随系统 → 中文 → English。
+     *
+     * 界面上每一条文案都过 Lang.t()，所以换个语言最省事的做法就是整页重建，
+     * 不用挨个控件 setText。
+     */
+    private void cycleLang() {
+        String next = Lang.nextMode(sp.getString("lang", "auto"));
+        sp.edit().putString("lang", next).apply();
+        Lang.init(this);
         recreateKeepingPage();
     }
 
@@ -776,8 +1016,12 @@ public class MainActivity extends Activity {
         b.setTextSize(16);
         b.setBackgroundColor(color);
         b.setAllCaps(false);
+        // 高度只给下限、不写死：英文文案比中文长，写死 50dp 会把折下来的第二行裁掉
+        //（"Open files from your PC (192.168.0.110)" 就是这么把主机名吃掉的）
+        b.setMinHeight(dp(50));
+        b.setPadding(dp(10), dp(12), dp(10), dp(12));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = dp(6);
         b.setLayoutParams(p);
         return b;
@@ -795,11 +1039,249 @@ public class MainActivity extends Activity {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 
+    // ---------------------------------------------------------------- 关于
+
+    /** 只在用户点的时候才联网出去，平时不请求任何东西。 */
+    static final String REPO_URL = "https://github.com/podcatcher962/LanSplice";
+
+    private void openUrl(String u) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u)));
+        } catch (Exception e) {
+            // 老人机、精简 ROM 可能没装浏览器。这里不能崩，告诉他地址让他自己抄。
+            toast(Lang.t("这台设备没有可用的浏览器，地址：") + u);
+        }
+    }
+
+    private void showAbout() {
+        String body = Lang.t("同一个路由器下，手机和电脑直接传，不经过任何服务器。\n\n")
+                + Lang.t("作者　永远的兰兰\n")
+                + Lang.t("版权　© 2026 永远的兰兰（MIT）\n")
+                + Lang.t("版本　") + versionName() + Lang.t("（手机端）\n\n")
+                + Lang.t("免责声明\n")
+                + Lang.t("本软件按「现状」提供，不附带任何明示或暗示的担保，包括但不限于对")
+                + Lang.t("适销性、特定用途适用性和不侵权的担保。\n")
+                + Lang.t("请只在你拥有或已获授权的设备与网络上使用。传什么、传给谁由你决定，")
+                + Lang.t("由此产生的后果由使用者自行承担；作者不承担因使用本软件造成的")
+                + Lang.t("数据丢失、传输失败或其他任何损失。\n")
+                + Lang.t("使用时请遵守所在地法律法规，不要传输你无权传输的内容。");
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle(Lang.t("关于 LanSplice"));
+        b.setMessage(body);
+        b.setPositiveButton(Lang.t("检查更新"), new DialogInterface.OnClickListener() {
+            public void onClick(DialogInterface d, int w) {
+                checkUpdate();
+            }
+        });
+        b.setNeutralButton(Lang.t("MIT 全文"), new DialogInterface.OnClickListener() {
+            public void onClick(DialogInterface d, int w) {
+                showMit();
+            }
+        });
+        b.setNegativeButton(Lang.t("关闭"), null);
+        b.show();
+    }
+
+    /**
+     * 查最新版。只有用户点「检查更新」才联网，平时一个请求都不发。
+     *
+     * 两种失败都要能看明白：
+     *   - 连不上 / 超时：告诉他可以点项目主页自己看，不要只丢一句「失败」；
+     *   - 解析不出：当成查不到，不误报「有新版本」。
+     * 用 8 秒连接超时 + 12 秒总闸：国内解析 api.github.com 偶尔会卡很久，
+     * 卡住比报错更难受，所以到了时间就自己收。
+     */
+    private void checkUpdate() {
+        final String cur = versionName();
+        toast(Lang.t("正在检查…"));
+        final boolean[] fin = {false};
+        final Handler h = new Handler(Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            public void run() {
+                if (fin[0]) {
+                    return;
+                }
+                fin[0] = true;
+                toast(Lang.t("检查超时了。可以点「项目主页」自己看一眼"));
+            }
+        }, 12000);
+        new Thread(new Runnable() {
+            public void run() {
+                String apkUrl = null;
+                String apkVer = null;
+                long apkSize = 0;
+                String err = null;
+                try {
+                    URL u = new URL("https://api.github.com/repos/podcatcher962/LanSplice/releases/latest");
+                    HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(8000);
+                    c.setRequestProperty("Accept", "application/vnd.github+json");
+                    c.setRequestProperty("User-Agent", "LanSplice-Android");
+                    int code = c.getResponseCode();
+                    if (code != 200) {
+                        throw new IOException("HTTP " + code);
+                    }
+                    BufferedReader r = new BufferedReader(
+                            new InputStreamReader(c.getInputStream(), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        sb.append(line);
+                    }
+                    r.close();
+                    c.disconnect();
+                    // 手机端和电脑端版本号不同步（一个 Release 里可能装着两个号），
+                    // 所以只认 APK 资产名里的那个号，不拿 Release 的 tag 去比。
+                    JSONArray as = new JSONObject(sb.toString()).optJSONArray("assets");
+                    if (as != null) {
+                        for (int i = 0; i < as.length(); i++) {
+                            JSONObject a = as.getJSONObject(i);
+                            String nm = a.optString("name", "");
+                            if (!nm.toLowerCase().endsWith(".apk")) {
+                                continue;
+                            }
+                            apkUrl = a.optString("browser_download_url", "");
+                            apkSize = a.optLong("size", 0);
+                            apkVer = verInName(nm);
+                            break;
+                        }
+                    }
+                } catch (Throwable t) {
+                    err = t.getClass().getSimpleName();
+                }
+                final String fu = apkUrl;
+                final String fv = apkVer;
+                final long fs = apkSize;
+                final String fe = err;
+                h.post(new Runnable() {
+                    public void run() {
+                        if (fin[0]) {
+                            return;
+                        }
+                        fin[0] = true;
+                        reportUpdate(cur, fv, fu, fs, fe);
+                    }
+                });
+            }
+        }, "check-update").start();
+    }
+
+    /** 从资产名里取版本号：LanSplice-1.9.2.apk -> 1.9.2 */
+    private static String verInName(String nm) {
+        if (nm == null) {
+            return null;
+        }
+        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)+)").matcher(nm);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /**
+     * 国内直连 release-assets 实测只有几十 KB/s，走中转。
+     * 这个是 2026-12-02 实测能直接吐文件（200 + Content-Length）的那个；
+     * hk.gh-proxy.com 已跳到新域名，cors.isteed.cc 在限流，都别用。
+     */
+    static final String MIRROR = "https://ghfast.top/";
+
+    private void reportUpdate(final String cur, final String ver, final String url,
+                              final long size, final String err) {
+        if (ver == null || url == null || url.length() == 0) {
+            toast(err == null
+                    ? Lang.t("仓库里没找到手机安装包，可以点「项目主页」看看")
+                    : Lang.t("连不上 GitHub（") + err + Lang.t("），可以点「项目主页」看看"));
+            return;
+        }
+        if (cmpVer(ver, cur) > 0) {
+            String sz = size > 0 ? "（" + (size / 1024) + " KB）" : "";
+            new AlertDialog.Builder(this)
+                    .setTitle(Lang.t("发现新版本 ") + ver)
+                    .setMessage(Lang.t("你现在装的是 ") + cur + Lang.t("。\n新包 ") + sz
+                            + Lang.t("\n\n点「下载」直接开始，走国内中转，比直连 GitHub 快得多。")
+                            + Lang.t("下完点通知栏安装，配对码和设置都会保留。"))
+                    .setPositiveButton(Lang.t("下载"), new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            downloadApk(url, "LanSplice-" + ver + ".apk");
+                        }
+                    })
+                    .setNegativeButton(Lang.t("以后"), null)
+                    .show();
+        } else {
+            toast(Lang.t("已是最新版本 ") + cur);
+        }
+    }
+
+    /** 交给系统下载器：进度在通知栏、断了它自己续，不占我们的前台服务。 */
+    private void downloadApk(String url, String name) {
+        try {
+            DownloadManager.Request r = new DownloadManager.Request(Uri.parse(MIRROR + url));
+            r.setTitle("LanSplice " + name.replace(".apk", ""));
+            r.setDescription(Lang.t("正在下载，完成后点通知安装"));
+            r.setMimeType("application/vnd.android.package-archive");
+            r.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+            ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(r);
+            toast(Lang.t("已开始下载，完成后点通知安装"));
+        } catch (Throwable t) {
+            // 个别精简 ROM 没有 DownloadManager，退回浏览器，别把人卡死在这
+            toast(Lang.t("交给浏览器下载"));
+            openUrl(MIRROR + url);
+        }
+    }
+
+    /** 按点分段比大小：1.10.1 > 1.9.2，不能直接比字符串。 */
+    private static int cmpVer(String a, String b) {
+        String[] x = a.split("[^0-9]");
+        String[] y = b.split("[^0-9]");
+        int n = Math.max(x.length, y.length);
+        for (int i = 0; i < n; i++) {
+            int vx = 0, vy = 0;
+            try {
+                vx = i < x.length && x[i].length() > 0 ? Integer.parseInt(x[i]) : 0;
+            } catch (Exception ignored) {
+            }
+            try {
+                vy = i < y.length && y[i].length() > 0 ? Integer.parseInt(y[i]) : 0;
+            } catch (Exception ignored) {
+            }
+            if (vx != vy) {
+                return vx > vy ? 1 : -1;
+            }
+        }
+        return 0;
+    }
+
+    /** 与仓库里的 LICENSE 一字不差，改许可时两边一起改。 */
+    private void showMit() {
+        String t = "MIT License\n\n"
+                + Lang.t("Copyright (c) 2026 永远的兰兰 (Lanlan Eternal)\n\n")
+                + "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+                + "of this software and associated documentation files (the \"Software\"), to deal\n"
+                + "in the Software without restriction, including without limitation the rights\n"
+                + "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
+                + "copies of the Software, and to permit persons to whom the Software is\n"
+                + "furnished to do so, subject to the following conditions:\n\n"
+                + "The above copyright notice and this permission notice shall be included in all\n"
+                + "copies or substantial portions of the Software.\n\n"
+                + "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+                + "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+                + "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
+                + "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+                + "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
+                + "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+                + "SOFTWARE.";
+        new AlertDialog.Builder(this)
+                .setTitle(Lang.t("MIT 许可"))
+                .setMessage(t)
+                .setPositiveButton(Lang.t("关闭"), null)
+                .show();
+    }
+
     // ---------------------------------------------------------------- 发现
 
     private void doDiscover() {
         devList.removeAllViews();
-        tvTip.setText("正在搜索…");
+        tvTip.setText(Lang.t("正在搜索…"));
         new Thread(new Runnable() {
             public void run() {
                 final Map<String, String[]> found = new LinkedHashMap<String, String[]>();
@@ -837,7 +1319,7 @@ public class MainActivity extends Activity {
                         try {
                             JSONObject o = new JSONObject(txt.substring(OFFER.length()));
                             String ip = in.getAddress().getHostAddress();
-                            String name = o.optString("name", "电脑");
+                            String name = o.optString("name", Lang.t("电脑"));
                             int wp = o.optInt("web", 0);
                             found.put(ip, new String[]{name, ip, String.valueOf(wp)});
                         } catch (Exception ignored) {
@@ -847,7 +1329,7 @@ public class MainActivity extends Activity {
                     final String m = e.getMessage();
                     ui.post(new Runnable() {
                         public void run() {
-                            tvTip.setText("搜索失败：" + m + "\n可以直接在下面填电脑地址。");
+                            tvTip.setText(Lang.t("搜索失败：") + m + Lang.t("\n可以直接在下面填电脑地址。"));
                         }
                     });
                     return;
@@ -869,12 +1351,12 @@ public class MainActivity extends Activity {
     private void showDevices(Map<String, String[]> found) {
         devList.removeAllViews();
         if (found.isEmpty()) {
-            tvTip.setText("没搜到。检查两点：手机和电脑连的是同一个路由器；"
-                    + "电脑上 LanSplice 是开着的（新版会自动开启手机接入）。"
-                    + "\n如果路由器开了「AP 隔离」，广播收不到，请在下面直接填电脑地址。");
+            tvTip.setText(Lang.t("没搜到。检查两点：手机和电脑连的是同一个路由器；")
+                    + Lang.t("电脑上 LanSplice 是开着的（新版会自动开启手机接入）。")
+                    + Lang.t("\n如果路由器开了「AP 隔离」，广播收不到，请在下面直接填电脑地址。"));
             return;
         }
-        tvTip.setText("找到 " + found.size() + " 台，点一下连接：");
+        tvTip.setText(Lang.t("找到 ") + found.size() + Lang.t(" 台，点一下连接："));
         for (String[] row : found.values()) {
             final String name = row[0];
             final String ip = row[1];
@@ -888,7 +1370,7 @@ public class MainActivity extends Activity {
                 public void onClick(View v) {
                     if (wp <= 0) {
                         // 广播里没有网页端口 = 对方是 1.9 之前的版本，没有常驻手机接入
-                        toast("这台电脑版本较旧，没开手机接入，先在电脑上点「工具 → 手机传文件」");
+                        toast(Lang.t("这台电脑版本较旧，没开手机接入，先在电脑上点「工具 → 手机传文件」"));
                     }
                     connectTo(ip, wp > 0 ? wp : DEFAULT_WEB_PORT, name);
                 }
@@ -907,9 +1389,9 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             // 绝大多数失败是「还没填配对码」。这时候如果只弹一句「配对码要 16 位」，
             // 用户不知道自己刚才哪一步没做——所以直接把光标送回那个框里。
-            String m = e.getMessage() == null ? "配对码不对" : e.getMessage();
+            String m = e.getMessage() == null ? Lang.t("配对码不对") : e.getMessage();
             toast(code.trim().length() == 0
-                    ? "先在上面填 16 位配对码（电脑主界面上「本机配对码」）"
+                    ? Lang.t("先在上面填 16 位配对码（电脑主界面上「本机配对码」）")
                     : m);
             try {
                 edCode.requestFocus();
@@ -939,7 +1421,7 @@ public class MainActivity extends Activity {
         if (pending.size() > 0) {
             // 页面加载完再发，因为要先让电脑端把网页服务认下这个连接
             tvOverlay.setVisibility(View.VISIBLE);
-            tvOverlay.setText("正在发送上次选的文件…");
+            tvOverlay.setText(Lang.t("正在发送上次选的文件…"));
         }
     }
 
@@ -972,13 +1454,13 @@ public class MainActivity extends Activity {
         }
         DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
         if (dm == null) {
-            toast("系统下载器不可用");
+            toast(Lang.t("系统下载器不可用"));
             return;
         }
         try {
             DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
             r.setTitle(name);
-            r.setDescription("来自电脑 · LanSplice");
+            r.setDescription(Lang.t("来自电脑 · LanSplice"));
             r.setNotificationVisibility(
                     DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
             if (!TextUtils.isEmpty(mime)) {
@@ -993,9 +1475,9 @@ public class MainActivity extends Activity {
                         Environment.DIRECTORY_DOWNLOADS, name);
             }
             dm.enqueue(r);
-            toast("开始下载：" + name);
+            toast(Lang.t("开始下载：") + name);
         } catch (Exception e) {
-            toast("下载失败：" + (e.getMessage() == null ? "未知原因" : e.getMessage()));
+            toast(Lang.t("下载失败：") + (e.getMessage() == null ? Lang.t("未知原因") : e.getMessage()));
         }
     }
 
@@ -1003,7 +1485,9 @@ public class MainActivity extends Activity {
     private void downloadToTree(final String url, final String mime,
                                 final String name, final String tree) {
         tvOverlay.setVisibility(View.VISIBLE);
-        tvOverlay.setText("正在下载：" + name);
+        tvOverlay.setText(Lang.t("正在下载：") + name);
+        // 这条是纯 Java 线程在读网络，锁屏后没有前台服务会被挂住
+        KeepAlive.begin(this, Lang.t("正在下载"), name);
         new Thread(new Runnable() {
             public void run() {
                 Uri doc = null;
@@ -1020,19 +1504,20 @@ public class MainActivity extends Activity {
                     // 同名再下一次时，系统会自动存成「xxx (1).xxx」而不是覆盖
                     doc = DocumentsContract.createDocument(getContentResolver(), dir, mt, name);
                     if (doc == null) {
-                        throw new Exception("这个目录写不进去");
+                        throw new Exception(Lang.t("这个目录写不进去"));
                     }
                     c = (HttpURLConnection) new URL(url).openConnection();
                     c.setConnectTimeout(8000);
                     c.setReadTimeout(300000);
                     if (c.getResponseCode() != 200) {
-                        throw new Exception("电脑端返回 " + c.getResponseCode());
+                        throw new Exception(Lang.t("电脑端返回 ") + c.getResponseCode());
                     }
                     long total = c.getContentLength();
+                    KeepAlive.wantWifi(total > 0 ? total : -1);
                     in = c.getInputStream();
                     out = getContentResolver().openOutputStream(doc);
                     if (out == null) {
-                        throw new Exception("打不开目标文件");
+                        throw new Exception(Lang.t("打不开目标文件"));
                     }
                     byte[] buf = new byte[64 * 1024];
                     long last = 0;
@@ -1047,19 +1532,21 @@ public class MainActivity extends Activity {
                         if (now - last > 400) {
                             last = now;
                             final String msg = total > 0
-                                    ? "正在下载 " + (got * 100 / total) + "%  "
+                                    ? Lang.t("正在下载 ") + (got * 100 / total) + "%  "
                                     + sizeText(got) + " / " + sizeText(total)
-                                    : "正在下载 " + sizeText(got);
+                                    : Lang.t("正在下载 ") + sizeText(got);
                             ui.post(new Runnable() {
                                 public void run() {
                                     tvOverlay.setText(msg);
                                 }
                             });
+                            // 通知栏跟着一起报进度，锁屏也能看到还剩多少
+                            KeepAlive.update(msg, total > 0 ? (int) (got * 100 / total) : -1);
                         }
                     }
                     out.flush();
                 } catch (Exception e) {
-                    err = e.getMessage() == null ? "未知原因" : e.getMessage();
+                    err = e.getMessage() == null ? Lang.t("未知原因") : e.getMessage();
                 } finally {
                     closeQuietly(in);
                     closeQuietly(out);
@@ -1076,18 +1563,19 @@ public class MainActivity extends Activity {
                 }
                 final String ferr = err;
                 final long fgot = got;
+                KeepAlive.end(MainActivity.this);
                 ui.post(new Runnable() {
                     public void run() {
                         if (ferr.length() > 0) {
-                            tvOverlay.setText("下载失败：" + ferr);
+                            tvOverlay.setText(Lang.t("下载失败：") + ferr);
                             tvOverlay.postDelayed(new Runnable() {
                                 public void run() {
                                     tvOverlay.setVisibility(View.GONE);
                                 }
                             }, 6000);
                         } else {
-                            tvOverlay.setText("已存到「"
-                                    + recvDirLabel().replace("（点这里改）", "")
+                            tvOverlay.setText(Lang.t("已存到「")
+                                    + recvDirLabel().replace(Lang.t("（点这里改）"), "")
                                     + "」：" + name + "  " + sizeText(fgot));
                             tvOverlay.postDelayed(new Runnable() {
                                 public void run() {
@@ -1135,7 +1623,7 @@ public class MainActivity extends Activity {
         if (errView == null) {
             return;
         }
-        errView.setText(head + "\n\n" + detail + "\n\n—— 点这里返回，重新填地址或配对码");
+        errView.setText(head + "\n\n" + detail + Lang.t("\n\n—— 点这里返回，重新填地址或配对码"));
         errView.setVisibility(View.VISIBLE);
         if (tvOverlay != null) {
             tvOverlay.setVisibility(View.GONE);
@@ -1180,7 +1668,7 @@ public class MainActivity extends Activity {
             // 有些应用只给文字，不给流
             String text = it.getStringExtra(Intent.EXTRA_TEXT);
             if (!TextUtils.isEmpty(text)) {
-                toast("这个分享只带了文字，请在网页里发送");
+                toast(Lang.t("这个分享只带了文字，请在网页里发送"));
             }
             return;
         }
@@ -1192,7 +1680,7 @@ public class MainActivity extends Activity {
             pageSetup.setVisibility(View.GONE);
             pageWeb.setVisibility(View.VISIBLE);
             tvOverlay.setVisibility(View.VISIBLE);
-            tvOverlay.setText("准备发送 " + pending.size() + " 个文件…");
+            tvOverlay.setText(Lang.t("准备发送 ") + pending.size() + Lang.t(" 个文件…"));
             if (web.getUrl() == null || !sameHost(web.getUrl())) {
                 connectTo(host, webPort, pcName);
             } else {
@@ -1200,7 +1688,7 @@ public class MainActivity extends Activity {
             }
         } else {
             // 还没连过：预填上次的配对码，能直接连就直接连，接上后自动发送
-            tvTip.setText("收到 " + pending.size() + " 个文件，先连接电脑，接上就自动发送。");
+            tvTip.setText(Lang.t("收到 ") + pending.size() + Lang.t(" 个文件，先连接电脑，接上就自动发送。"));
             String lastHost = sp.getString("host", "");
             if (lastHost.length() > 0 && edCode.getText().toString().trim().length() >= 16) {
                 connectTo(lastHost, DEFAULT_WEB_PORT, "");
@@ -1215,6 +1703,7 @@ public class MainActivity extends Activity {
         final ArrayList<Uri> batch = new ArrayList<Uri>(pending);
         pending.clear();
         tvOverlay.setVisibility(View.VISIBLE);
+        KeepAlive.begin(this, Lang.t("正在发送到电脑"), batch.size() + Lang.t(" 个文件"));
         new Thread(new Runnable() {
             public void run() {
                 int ok = 0;
@@ -1225,10 +1714,12 @@ public class MainActivity extends Activity {
                     final int idx = i;
                     ui.post(new Runnable() {
                         public void run() {
-                            tvOverlay.setText("正在发送 " + (idx + 1) + "/" + batch.size()
+                            tvOverlay.setText(Lang.t("正在发送 ") + (idx + 1) + "/" + batch.size()
                                     + "：" + nm);
                         }
                     });
+                    KeepAlive.update(Lang.t("正在发送 ") + (idx + 1) + "/" + batch.size()
+                            + "：" + nm, -1);
                     try {
                         upload(u, nm);
                         ok++;
@@ -1238,18 +1729,19 @@ public class MainActivity extends Activity {
                 }
                 final int fok = ok;
                 final String ferr = err;
+                KeepAlive.end(MainActivity.this);
                 ui.post(new Runnable() {
                     public void run() {
                         if (ferr.length() > 0) {
-                            tvOverlay.setText("发送完成 " + fok + "/" + batch.size()
-                                    + "，有一个失败：" + ferr);
+                            tvOverlay.setText(Lang.t("发送完成 ") + fok + "/" + batch.size()
+                                    + Lang.t("，有一个失败：") + ferr);
                             tvOverlay.postDelayed(new Runnable() {
                                 public void run() {
                                     tvOverlay.setVisibility(View.GONE);
                                 }
                             }, 6000);
                         } else {
-                            tvOverlay.setText("已发送 " + fok + " 个文件到电脑");
+                            tvOverlay.setText(Lang.t("已发送 ") + fok + Lang.t(" 个文件到电脑"));
                             tvOverlay.postDelayed(new Runnable() {
                                 public void run() {
                                     tvOverlay.setVisibility(View.GONE);
@@ -1285,7 +1777,7 @@ public class MainActivity extends Activity {
             in = new FileInputStream(tmp);
         }
         if (in == null) {
-            throw new Exception("读不到这个文件");
+            throw new Exception(Lang.t("读不到这个文件"));
         }
         String url = "http://" + host + ":" + webPort + "/up?t=" + token
                 + "&name=" + URLEncoder.encode(name, "UTF-8");
@@ -1296,7 +1788,8 @@ public class MainActivity extends Activity {
         c.setReadTimeout(300000);
         c.setFixedLengthStreamingMode(size);
         c.setRequestProperty("Content-Type", "application/octet-stream");
-        OutputStream os = c.getOutputStream();
+        OutputStream os = progress(c.getOutputStream(), name, size);
+        KeepAlive.wantWifi(size);
         copy(in, os, size);
         os.flush();
         os.close();
@@ -1307,8 +1800,38 @@ public class MainActivity extends Activity {
         int code = c.getResponseCode();
         c.disconnect();
         if (code != 200) {
-            throw new Exception("电脑端返回 " + code);
+            throw new Exception(Lang.t("电脑端返回 ") + code);
         }
+    }
+
+    /**
+     * 带进度的输出流。
+     *
+     * 分享上传是「一个大文件一路 copy 下去」，中间没有任何回调：通知栏会一直停在
+     * 「正在发送 1/1」，而保活那边 20 分钟没进度就自己收摊。这里每写一块顺手报
+     * 一次，两个问题一起解决。
+     */
+    private static OutputStream progress(OutputStream os, final String name, final long total) {
+        return new java.io.FilterOutputStream(os) {
+            long done = 0;
+            long last = 0;
+
+            @Override
+            public void write(byte[] b, int off, int len) throws java.io.IOException {
+                out.write(b, off, len);
+                done += len;
+                long now = System.currentTimeMillis();
+                if (now - last < 800) {
+                    return;
+                }
+                last = now;
+                int pc = total > 0 ? (int) (done * 100 / total) : -1;
+                KeepAlive.update(Lang.t("正在发送：") + name
+                        + (pc >= 0
+                        ? "  " + pc + "%  " + sizeText(done) + " / " + sizeText(total)
+                        : "  " + sizeText(done)), pc);
+            }
+        };
     }
 
     private static void copy(InputStream in, OutputStream out, long limit) throws Exception {
@@ -1423,8 +1946,8 @@ public class MainActivity extends Activity {
         }
         sp.edit().putString("recv_tree", u.toString()).apply();
         refreshSettings();
-        String n = recvDirLabel().replace("（点这里改）", "");
-        toast("以后电脑发来的文件存到「" + n + "」");
+        String n = recvDirLabel().replace(Lang.t("（点这里改）"), "");
+        toast(Lang.t("以后电脑发来的文件存到「") + n + "」");
     }
 
     /** 选中的目录还在不在、能不能写。不在了就该回退到系统下载目录。 */
@@ -1515,7 +2038,7 @@ public class MainActivity extends Activity {
         try {
             StringWriter sw = new StringWriter();
             e.printStackTrace(new PrintWriter(sw));
-            showText("启动失败：\n\n" + sw.toString(), false);
+            showText(Lang.t("启动失败：\n\n") + sw.toString(), false);
         } catch (Throwable ignored) {
         }
     }

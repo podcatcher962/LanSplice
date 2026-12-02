@@ -81,7 +81,14 @@ a = Analysis(
     # Python 标准库和本程序都不需要它，直接排掉。
     excludes=['win32com', 'pythoncom', 'pywintypes', 'pywin32',
               'win32ui', 'pywin', 'win32api',
-              'win32con', 'win32gui', 'win32process', 'winerror'],
+              'win32con', 'win32gui', 'win32process', 'winerror',
+              # v2.1.2：这些是构建期工具，运行时一行都不 import。
+              # 即使干净 venv，钩子也会把 setuptools(1.04 MB)、
+              # pkg_resources(437 KB)、packaging、distutils、pydoc 拖进 PYZ，
+              # 多出约 2.2 MB 解压体积。源码里一个都没引用，排掉。
+              'setuptools', 'pkg_resources', 'distutils', 'packaging',
+              'pefile', 'PyInstaller', 'pydoc', 'pydoc_data',
+              'doctest', 'unittest', 'lib2to3', 'xmlrpc'],
     noarchive=False,
     optimize=0,
 )

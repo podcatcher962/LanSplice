@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{PKG}"
-    android:versionCode="3"
+    android:versionCode="{VC}"
     android:versionName="{VER}">
 
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
@@ -11,6 +11,19 @@
          系统会为这次读取临时授权；落盘在电脑上，手机上不写盘。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- 1.10 起传输期间跑前台服务，锁屏不断。
+         WAKE_LOCK：PARTIAL_WAKE_LOCK 锁 CPU，WifiLock 也要这条权限；
+         FOREGROUND_SERVICE(_DATA_SYNC)：Android 14 起前台服务必须声明类型；
+         POST_NOTIFICATIONS：Android 13 起通知要用户同意，否则前台服务的通知不显示。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- 让用户能一键把本应用排除在省电优化之外。不带它，设置页那个入口
+         在部分 ROM 上会直接打开失败。 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:label="{APP_NAME}"
@@ -45,5 +58,12 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+
+        <!-- 传输期间的前台服务。exported=false：只有本应用能启动它，
+             别的应用没有理由也不需要碰它。 -->
+        <service
+            android:name=".KeepAlive"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

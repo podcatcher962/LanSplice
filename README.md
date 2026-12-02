@@ -124,6 +124,10 @@ the whole interface switches instantly, no restart.
 In English mode the window title becomes `LanSplice · Direct PC Transfer`; menus, dialogs,
 help, diagnostics and logs are all English — no half-translated screens.
 
+**The Android app can switch too** (from 1.10.3): Settings → Language, cycling through System
+default / 中文 / English, applied instantly and including the notification text. Phone and PC keep
+their own choice; they don't sync.
+
 ---
 
 ## Usage
@@ -544,6 +548,53 @@ independent of this project's MIT terms.
 ---
 
 ## Changelog
+
+> Desktop and Android are **two independent version lines** shipped in the same Release.
+> v2.1.2 below is the Windows build; the Android app is at 1.10.3.
+
+**v2.1.2** — rebuilt About window, LAN IP no longer picks a virtual adapter, three speed-ups
+- **About window redone**: the project link is clickable, it states that Releases are the only
+  official builds, and there is a **manual "check for updates"** button. It goes online only when
+  clicked, reads a single field from `api.github.com`, and returns in ~0.9 s. Also fixed the trap
+  that `urllib`'s `timeout` **does not cover DNS** — resolving `api.github.com` in China can hang
+  20–30 s, which made the button look frozen; there is an 8 s watchdog now.
+- **Local IP now comes from the kernel routing table** instead of "first non-127 interface".
+  On machines with VirtualBox / VMware / Hyper-V the old code showed `192.168.56.1`, a virtual
+  adapter nobody can reach. A UDP socket to `223.5.5.5` is opened purely to read the egress address
+  (**no packet is sent**).
+- **Three opt-in speed-ups**: 2 MB frames (a quarter of the frames), a "fast mode" that skips
+  per-segment SHA-256 (**no resume from a partial file, that is the trade**), and file-level
+  parallelism of 1/2/3/4 connections. All negotiated through `caps`; older peers silently keep
+  512 KB frames, per-segment hashing and a single connection.
+- **Measured on loopback** (receiver on a spinning disk): 64 MB standard 122.9 MB/s; fast mode
+  224.0 MB/s (+82%); four lanes 291.3 MB/s (+142%); 1000 × 4 KB files in 9.37 s (107 files/s);
+  512 MB interrupted at 80 MB, resumed in 3.42 s sending only the remaining 432 MB, SHA-256 OK.
+  **This is loopback, not network throughput** — do not quote it as "3× faster".
+- The spec gained 12 `excludes` (build-time tools that are never imported at runtime): 1.28 MB smaller.
+- Protocol untouched — 2.1.2 still talks to 2.1.1, 2.1.0 and 1.9.2. Verified: a 2.1.2 client
+  against a 2.1.1 server sees `caps = (resume,)`, falls back to 512 KB frames, 64 MB at 78.9 MB/s,
+  SHA-256 matches.
+
+**Android 1.10.3** — survives the lock screen, real About screen, update check, Chinese/English
+- **Background survival**: a foreground service runs only while transferring, with filename and
+  percentage in the notification. A `PARTIAL_WAKE_LOCK` is held throughout; the **Wi-Fi lock is
+  acquired only for files ≥ 32 MB** so small sends don't power up the radio. The service stops
+  itself after 20 minutes without progress, and **does not exist when idle** — no notification,
+  no locks, same standby drain as any other app.
+- **About screen**: author, version, clickable project link, the full disclaimer and the MIT text.
+- **Update check**: compares the **version in the APK asset name**, because desktop 2.1.2 and
+  Android 1.10.3 share one Release — comparing the tag would always report "2.1.2 is newer".
+  New builds download through a China-friendly mirror (`ghfast.top`) and are handed to the system
+  downloader (notification progress, resume after a drop, tap to install).
+- **Bilingual**: a "Language" row in settings cycles System default / 中文 / English, applied
+  instantly; all 128 UI strings are translated, **including the notification**.
+- **Buttons no longer pretend to be text fields**: the four settings rows used to share the exact
+  background of the pairing-code input. Now white + border means "you can type here", grey without
+  a border with a `›` (and a pressed state) means "tapping does something".
+- Fixed a real bug: uploading one large file from the share sheet reported progress only once, at
+  the end — a 2 GB file could take 15 minutes with zero callbacks and trip the service's own
+  "20 minutes without progress" guard. It reports real percentages every 800 ms now.
+- Same signing key, versionCode 3 → 7, in-place update keeps the pairing code and settings.
 
 **v2.1.1** — "Allow through firewall" was missing the phone's port
 - **Fixes a bug a real user hit**: the phone page would never open, just
