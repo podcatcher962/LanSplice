@@ -550,7 +550,24 @@ independent of this project's MIT terms.
 ## Changelog
 
 > Desktop and Android are **two independent version lines** shipped in the same Release.
-> v2.1.2 below is the Windows build; the Android app is at 1.10.3.
+> v2.1.2 below is the Windows build; the Android app is at 1.10.4.
+
+**Android 1.10.4** — fixes a cold-start crash when sharing a large file
+- **Symptom**: sharing a big file to LanSplice from the gallery or a chat app occasionally closed
+  the app before it appeared, with no error. It only happened on a cold start.
+- **Cause**: Android requires `startForeground()` within 5 seconds of `startForegroundService()`
+  (`ForegroundServiceDidNotStartInTimeException`). The call lived only in `onStartCommand()`, and
+  on a cold share the main thread is busy building the WebView, so the command queued too late and
+  the process was killed at the five-second mark.
+- **Fix**: report from `onCreate()` as the very first thing; `onStartCommand()` refreshes the
+  notification title afterwards. versionCode 8, same signing key, install straight over the old one.
+- **Measured on a real phone** (Redmi K80 Ultra to Windows over gigabit Wi-Fi, 4 TB spinning
+  receiver): 300 MB screen on 3.7 s / **81.4 MB/s**; 2 GB locked 69.7 s / **29.4 MB/s**;
+  2 GB screen on 28.0 s / **73.2 MB/s**; SHA-256 matched on all three.
+- **The lock-screen drop (about 40%) is not ours**: the receiver writes 128.9 MB/s raw, the link is
+  5 GHz / 1201 Mbps at -28 dBm, and the `PARTIAL_WAKE_LOCK` is held throughout. What drops is the
+  CPU clock, which Android throttles on lock and a wake lock cannot prevent.
+- Desktop is **unchanged** at 2.1.2; there is nothing to re-download.
 
 **v2.1.2** — rebuilt About window, LAN IP no longer picks a virtual adapter, three speed-ups
 - **About window redone**: the project link is clickable, it states that Releases are the only

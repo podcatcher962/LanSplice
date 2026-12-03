@@ -574,7 +574,24 @@ pyinstaller -F -w --name LanSplice \
 ## 更新记录
 
 > 桌面端和手机端是**两条独立的版本线**，同一条 Release 各自递增。
-> 下面的 v2.1.2 指 Windows 桌面；手机端最新是 1.10.3。
+> 下面的 v2.1.2 指 Windows 桌面；手机端最新是 1.10.4。
+
+**手机端 1.10.4** — 修掉分享大文件时的冷启动闪退
+- **现象**：从相册或聊天软件「分享」一个大文件给 LanSplice，偶尔 App 还没打开就退回桌面，
+  没有报错，看着像自己闪退。热启动（App 已在后台）不会出现，只在刚点完分享时偶发。
+- **根因**：安卓规定调了 `startForegroundService()` 之后必须 5 秒内 `startForeground()`，
+  否则系统直接杀进程（`ForegroundServiceDidNotStartInTimeException`）。原来这条只在
+  `onStartCommand()` 里调，而冷启动分享时主线程正在建 WebView，命令排在后面，
+  5 秒一到进程就没了。
+- **改法**：`onCreate()` 里第一件事就报到，`onStartCommand()` 再刷一次通知标题
+  （「正在发送 xxx」）。versionCode 8，同一把证书，覆盖安装，配对码和设置都保留。
+- **真机实测**（Redmi K80 至尊版 → Windows，千兆 Wi-Fi，接收盘是 4 TB 机械盘）：
+  300 MB 亮屏 3.7 秒 / **81.4 MB/s**；2 GB 锁屏 69.7 秒 / **29.4 MB/s**；
+  2 GB 亮屏 28.0 秒 / **73.2 MB/s**。三次 sha256 全部逐字节一致。
+- **锁屏掉速约四成，不是软件的问题**：接收盘裸写 128.9 MB/s、Wi-Fi 5 GHz / 1201 Mbps /
+  信号 -28 dBm 都够用，`PARTIAL_WAKE_LOCK`（`lansplice:xfer`）全程持有。
+  掉的是 CPU 频率——锁屏后系统降频，CPU 锁管不了调频，应用层改不动。
+- 桌面端**没有改动**，仍是 2.1.2，不用重新下载。
 
 **v2.1.2** — 关于窗口重做、本机 IP 不再选到虚拟网卡、传输提速三项
 - **「关于」重做**：项目地址可点、写明「最新版以 Releases 为准」、新增**手动「检查更新」**。

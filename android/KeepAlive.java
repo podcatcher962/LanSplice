@@ -150,7 +150,16 @@ public class KeepAlive extends Service {
         inst = this;
         Lang.init(this);          // 通知栏里的字也要跟着语言走
         touched = System.currentTimeMillis();
-        makeChannel();
+        // 必须在本方法里就报到，不能等到 onStartCommand。
+        // startForegroundService() 一返回，系统只给 5 秒；而主线程这时往往正
+        // 在建 WebView、加载网页（冷启动分享文件就是这条路），onStartCommand
+        // 排不上队，5 秒一到就抛 ForegroundServiceDidNotStartInTimeException
+        // 直接把进程杀掉——用户看到的是「闪退」，传输一个字节都没发出去。
+        try {
+            makeChannel();
+            startForeground(NID, build());
+        } catch (Throwable ignored) {
+        }
         acquire();
         h.postDelayed(watch, 60L * 1000);
     }
